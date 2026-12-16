@@ -6,6 +6,7 @@ import { sql } from 'drizzle-orm';
 import ws from "ws";
 import net from "net";
 import * as schema from "@shared/schema";
+import { acquirePostgresAccessToken, resolveAppSsl, resolveDbAuthMode } from "./azurePostgres";
 
 if (!process.env.DATABASE_URL && !process.env.PGHOST) {
   throw new Error(
@@ -49,7 +50,8 @@ const isReplit = !!process.env.REPL_ID;
 //      - "disable"                   → no SSL  (safe for Docker-internal networks)
 //      - "verify-full" / "verify-ca" → SSL + certificate verification
 //      - anything else               → SSL without CA pinning (require / prefer / allow)
-//   3. Hostname heuristics → localhost/helium/127.0.0.1 → no SSL; everything else → require
+//   3. Azure Database hostnames → verify-full when sslmode is absent
+//   4. Other hostnames → localhost/helium/127.0.0.1 no SSL; everything else require
 //
 // Docker/Portainer tip: add ?sslmode=disable to DATABASE_URL when your Postgres
 // container is on the same Docker network and doesn't have SSL configured.
@@ -58,21 +60,7 @@ function resolveSslOption(
   sslmodeParam: string | null,
   isLocalHost: boolean
 ): false | "require" | { rejectUnauthorized: boolean } {
-  if (isSupabase) {
-    // Supabase direct connections use a trusted cert → strict by default.
-    // Supabase connection poolers (PgBouncer) use a self-signed cert.
-    // Add ?sslmode=require to DATABASE_URL to use SSL without CA verification
-    // (needed when the pooler presents a self-signed certificate).
-    if (sslmodeParam === "require") return "require";
-    if (sslmodeParam === "disable") return false;
-    return { rejectUnauthorized: true };
-  }
-  if (sslmodeParam === "disable") return false;
-  if (sslmodeParam === "verify-full" || sslmodeParam === "verify-ca") return { rejectUnauthorized: true };
-  if (sslmodeParam !== null) return "require";
-  // No explicit sslmode — fall back to hostname heuristics.
-  if (isLocalHost) return false;
-  return "require";
+  return resolveAppSsl(hostname, sslmodeParam, isLocalHost, isSupabase);
 }
 
 function createDb() {
@@ -98,11 +86,28 @@ function createDb() {
         return net.createConnection({ host, port, family: 4 });
       }
     : undefined;
-  const client = postgres(databaseUrl, {
-    ssl: sslOption,
-    prepare: false,
-    ...(socketOption ? { socket: socketOption } : {}),
-  });
+  const authMode = resolveDbAuthMode();
+  const username = process.env.AZURE_POSTGRES_USER?.trim() || decodeURIComponent(parsedUrl.username);
+  if (authMode === "azure-identity" && !username) {
+    throw new Error("azure-identity authentication requires a database user (URI user or AZURE_POSTGRES_USER)");
+  }
+  const client = authMode === "azure-identity"
+    ? postgres({
+        host: hostname,
+        port: Number(parsedUrl.port || 5432),
+        database: decodeURIComponent(parsedUrl.pathname.replace(/^\//, "")),
+        username,
+        password: () => acquirePostgresAccessToken(hostname),
+        ssl: sslOption,
+        prepare: false,
+        max_lifetime: 45 * 60,
+        ...(socketOption ? { socket: socketOption } : {}),
+      })
+    : postgres(databaseUrl, {
+        ssl: sslOption,
+        prepare: false,
+        ...(socketOption ? { socket: socketOption } : {}),
+      });
   return { db: pgDrizzle(client, { schema }), pool: undefined };
 }
 
