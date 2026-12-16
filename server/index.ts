@@ -13,6 +13,8 @@ import { createActivityAudit, createUsageRelay, type UsageRelayOptions } from ".
 import { tryAceSsoFromRequest, type AceAuthRequest } from "./aceSso";
 import { initializeRsvpRoster } from "./rsvpStorage";
 import { normalizeAceHostname, guardProductionPublicPages } from "./publicPageRouting";
+import { registerHealthRoutes } from "./health";
+import { acquirePostgresAccessToken, resolveDbAuthMode, resolveSessionSsl } from "./azurePostgres";
 
 // Extend Express session
 declare module "express-session" {
@@ -22,6 +24,7 @@ declare module "express-session" {
 }
 
 const app = express();
+registerHealthRoutes(app);
 // Trust the first proxy hop so req.ip reflects the real client IP from X-Forwarded-For.
 // Required for correct per-client rate limiting behind Replit's reverse proxy.
 app.set("trust proxy", 1);
@@ -47,15 +50,33 @@ function buildSessionPool(): InstanceType<typeof PgPool> | undefined {
     const host = parsed.hostname;
     const isLocal = host === "localhost" || host === "127.0.0.1" || host === "helium";
     const sslmodeParam = parsed.searchParams.get("sslmode");
-    const noSsl = sslmodeParam === "disable" || isLocal;
+    const authMode = resolveDbAuthMode();
+    const user = process.env.AZURE_POSTGRES_USER?.trim() || decodeURIComponent(parsed.username);
 
     // Remove sslmode so pg's URL parser doesn't set its own TLS options.
     parsed.searchParams.delete("sslmode");
+    const ssl = resolveSessionSsl(host, sslmodeParam, isLocal);
+    if (authMode === "azure-identity") {
+      if (!user) {
+        throw new Error("azure-identity authentication requires a database user (URI user or AZURE_POSTGRES_USER)");
+      }
+      return new PgPool({
+        host,
+        port: Number(parsed.port || 5432),
+        database: decodeURIComponent(parsed.pathname.replace(/^\//, "")),
+        user,
+        password: () => acquirePostgresAccessToken(host),
+        ssl,
+        max: 2,
+        maxLifetimeSeconds: 45 * 60,
+      } as ConstructorParameters<typeof PgPool>[0]);
+    }
     const cleanUrl = parsed.toString();
-
-    const ssl: boolean | object = noSsl ? false : { rejectUnauthorized: false };
     return new PgPool({ connectionString: cleanUrl, ssl: ssl as any, max: 2 });
-  } catch {
+  } catch (error) {
+    if ((process.env.DB_AUTH_MODE || "").trim().toLowerCase() === "azure-identity") {
+      throw error;
+    }
     return undefined;
   }
 }
